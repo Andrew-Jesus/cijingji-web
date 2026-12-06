@@ -39,9 +39,10 @@ import { claimLocalData } from "./claim";
 import { pickPlan } from "./mergePlan";
 import { pickProfile } from "./mergeProfile";
 import { resolveRemoteSeeds, seedsSyncable } from "./remoteSeeds";
+import { shouldSyncAfterAnswer } from "./throttle";
 
 /** 什么时候trigger的同步。只为排查用（"到底哪个时机把它跑起来的"） */
-export type SyncReason = "login" | "home" | "session-end" | "online" | "manual";
+export type SyncReason = "login" | "home" | "session-end" | "online" | "manual" | "answer";
 
 export interface SyncResult {
   status: "ok" | "skipped" | "failed";
@@ -82,6 +83,9 @@ export function syncNow(reason: SyncReason): Promise<SyncResult> {
   const running = runSync(reason).finally(() => {
     // 用 `===` 确认清掉的是自己这一次 —— 否则会把后来者的锁误删
     if (inFlight === running) inFlight = null;
+    // 节流的时间戳在这里盖，而不是在 `syncAfterAnswer` 里 ——
+    // 这样"进页面自动同步"也算数，刚进页面就答题不会立刻再推一遍。
+    lastFinishedAt = Date.now();
   });
 
   inFlight = running;
@@ -91,6 +95,47 @@ export function syncNow(reason: SyncReason): Promise<SyncResult> {
 /** 现在有没有同步在跑（给开发者模式看） */
 export function isSyncing(): boolean {
   return inFlight !== null;
+}
+
+// -------------------------------------------------- 作答后的"顺手推一把"
+
+/**
+ * 为什么还要多这一个时机
+ *
+ * 原来的四个时机（进页面 / 登录 / 断网恢复 / 学习页结算）都假定
+ * **用户会好好收尾**。可真实用法是"练一半就关掉"：12-06 实测，
+ * 登录那次同步之后做的 29 条作答一直躺在本地，要手动刷新页面才上云。
+ * 数据没丢，但"两台设备看到的不一样"这件事会一直存在 ——
+ * 而如果是手机练完直接搁着，那批就只能等它下次被打开。
+ *
+ * 所以补一条：**只要真的往库里写了流水，就顺手推一次**。
+ * 它不依赖收尾动作，只依赖"已经做了什么"。
+ *
+ * ── 为什么是节流，不是每次都推 ─────────────────────────────
+ * 一次同步是**全量**合并（十几条请求，含整份拉取），每答一题推一次
+ * 等于把流量和电都烧在重复的活上。5 分钟这个数是从用法倒推的：
+ * 一次练习通常 5–10 分钟，等于"练完一段推一次"。
+ *
+ * 注意它和"刻意不做定时轮询"不冲突：轮询是**没人操作也发请求**，
+ * 这个只在**用户刚刚产生了数据**时才发，且 5 分钟内只发一次。
+ * 判断规则本身在 `./throttle.ts`（纯函数，可单测）。
+ */
+
+/**
+ * 上一次同步真正跑完的时刻（成功、失败都算）。
+ * 失败也要等一会儿再试 —— 否则断网时会变成每答一题发一次必失败的请求。
+ */
+let lastFinishedAt = 0;
+
+/**
+ * 作答之后调用。**不满足节流条件时返回 null**，调用方 `void` 掉即可。
+ * 不 await：写库已经成功了，推不推得上去是后台的事。
+ */
+export function syncAfterAnswer(now = Date.now()): Promise<SyncResult> | null {
+  if (!shouldSyncAfterAnswer(now, lastFinishedAt)) return null;
+  // 先记账再发起：连答几题时后面的调用会被这里挡住，不会排队触发好几次
+  lastFinishedAt = now;
+  return syncNow("answer");
 }
 
 async function runSync(reason: SyncReason): Promise<SyncResult> {

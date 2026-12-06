@@ -106,7 +106,7 @@ import type {
   StudyCard,
   StudySummary,
 } from "@/lib/study/types";
-import { syncNow } from "@/lib/sync/sync";
+import { syncAfterAnswer, syncNow } from "@/lib/sync/sync";
 
 /** 例句在界面上的样子。`isAiGenerated` 是**唯一**决定标注文案的字段 */
 interface ExampleView {
@@ -680,8 +680,10 @@ export default function StudyPage() {
     // 一次事务里同时写"作答流水"和"这个词的记忆状态"：
     // 流水是真相、状态是它的派生值，两者中间不允许出现"有流水无状态"的缝
     // （那条缝的表现是"这词我明明练过，怎么又按生词推给我"，而且不报错）。
+    let wroteLog = false;
     try {
       await recordAnswer(record, now);
+      wroteLog = true;
     } catch {
       pushNotice({
         key: "review-log",
@@ -690,6 +692,10 @@ export default function StudyPage() {
         detail: "本地库写入失败。不影响继续练，但这次的记录会缺一条。",
       });
     }
+
+    // 刚写进一条流水 —— 顺手推一把（内部 5 分钟节流，不 await）。
+    // 它专治"练一半就关掉"：以前只有结算时才推，没走到结算的那批会一直留在本机。
+    if (wroteLog) void syncAfterAnswer();
 
     const moved = advance(queue, pos, rating);
     setQueue(moved.queue);

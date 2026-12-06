@@ -52,6 +52,7 @@ import {
   type ClozeGrade,
 } from "@/lib/study/cloze";
 import type { ReviewRecord } from "@/lib/study/types";
+import { syncAfterAnswer } from "@/lib/sync/sync";
 
 /* ══════════════════════════ 页面骨架 ══════════════════════════ */
 
@@ -353,6 +354,10 @@ function ClozeScreen({ unitId }: { unitId: string }) {
       // 一条一条写，但**一起等**：少一次 await 的串行累加，也便于统计失败数
       const settled = await Promise.allSettled(records.map((r) => recordAnswer(r, now)));
       const failed = settled.filter((s) => s.status === "rejected").length;
+
+      // 完形页没有"结算"这一步，以前交完卷这批流水要等下次进页面才上云。
+      // 顺手推一把（内部 5 分钟节流），与背单词页同一个口子。
+      if (records.length > failed) void syncAfterAnswer();
 
       if (records.length === 0) {
         saveNote = "这套题里的词在本地词库里查不到，没有计入复习安排。";
