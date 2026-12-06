@@ -28,7 +28,7 @@
  *     首页加载与 online 事件很容易同时触发，不锁就会两份流程互相踩。
  */
 import { db } from "@/lib/db/local";
-import type { DailyPlan, Profile, ReviewLog, UserExample } from "@/lib/db/types";
+import type { DailyPlan, Profile, ReviewLog, SeedLedgerEntry, UserExample } from "@/lib/db/types";
 import {
   getSupabaseBrowserClient,
   readLocalSession,
@@ -38,6 +38,7 @@ import {
 import { claimLocalData } from "./claim";
 import { pickPlan } from "./mergePlan";
 import { pickProfile } from "./mergeProfile";
+import { resolveRemoteSeeds, seedsSyncable } from "./remoteSeeds";
 
 /** 什么时候trigger的同步。只为排查用（"到底哪个时机把它跑起来的"） */
 export type SyncReason = "login" | "home" | "session-end" | "online" | "manual";
@@ -148,6 +149,24 @@ async function runSync(reason: SyncReason): Promise<SyncResult> {
     pulled += exampleDelta.pulled;
 
     /**
+     * `seed_ledger`（瓜子消费账）也走只增不改的路子：spend / refund 都是
+     * 记了就不改的行，两台设备的账本并起来就是全集。
+     * 产出侧不在这张表里 —— 余额是流水重放算出来的，与设备无关。
+     */
+    // 云端读不到这张表时连推都不推：推上去同样会撞「表不存在」。
+    // 本机的账一直在，等下一轮同步再补。
+    if (seedsSyncable(remote)) {
+      const seedDelta = await syncAppendOnly(
+        supabase,
+        "seed_ledger",
+        ownedBy(await db.seed_ledger.toArray(), userId),
+        remote.seeds,
+      );
+      pushed += seedDelta.pushed;
+      pulled += seedDelta.pulled;
+    }
+
+    /**
      * `word_states` 与 `cloze_sets` **刻意不在这里**。
      *
      * 两张都是"读时能自己长回来"的东西：
@@ -184,6 +203,8 @@ interface RemoteSnapshot {
   plans: DailyPlan[];
   logs: ReviewLog[];
   examples: UserExample[];
+  /** null = 云端这张表这一轮读不到（多半是迁移 0003 还没跑），瓜子账跳过。见 remoteSeeds.ts */
+  seeds: SeedLedgerEntry[] | null;
 }
 
 /**
@@ -199,6 +220,8 @@ async function pullAll(
   supabase: BrowserSupabaseClient,
   userId: string,
 ): Promise<RemoteSnapshot> {
+  // 四张老表：任何一张读错都抛 —— 它们是主数据，错了就该让这次同步算失败。
+  // 瓜子消费账不在这批里：它是后加的表，读不到时降级而不是拖垮整次同步。
   const [profiles, plans, logs, examples] = await Promise.all([
     supabase.from("profiles").select("*").eq("id", userId),
     supabase.from("daily_plans").select("*").eq("user_id", userId),
@@ -214,6 +237,9 @@ async function pullAll(
     plans: (plans.data ?? []) as DailyPlan[],
     logs: (logs.data ?? []) as ReviewLog[],
     examples: (examples.data ?? []) as UserExample[],
+    seeds: resolveRemoteSeeds(
+      await supabase.from("seed_ledger").select("*").eq("user_id", userId),
+    ),
   };
 }
 
@@ -333,20 +359,20 @@ async function syncPlans(
 // ------------------------------------------------------------------ 只增不改的两张表
 
 /**
- * `review_logs` 与 `user_examples`：**流水账，只增不改**。
+ * `review_logs` / `user_examples` / `seed_ledger`：**流水账，只增不改**。
  *
  * 因为从不修改，两台设备的记录并起来就是全集，「谁覆盖谁」这个问题根本不存在 ——
  * 这也是**应该尽量让数据长成这样**的原因：最省事的一类数据。
  *
- * 两张表的主键都由客户端生成（`review_logs` 用随机 id、`user_examples` 用
- * `ex:<user_id>:<词>:<兴趣>` 这种确定性键 —— 主人的位置见 `lib/db/ids.ts`），
- * 所以两边 id 一定对得上，差集就能算准。
+ * 三张表的主键都由客户端生成（`review_logs` 用随机 id、`user_examples` 用
+ * `ex:<user_id>:<词>:<兴趣>` 这种确定性键、瓜子账用 `sv:<user_id>:<毫秒>:<随机>` ——
+ * 主人的位置见 `lib/db/ids.ts`），所以两边 id 一定对得上，差集就能算准。
  */
 async function syncAppendOnly(
   supabase: BrowserSupabaseClient,
-  table: "review_logs" | "user_examples",
-  localRows: Array<ReviewLog | UserExample>,
-  remoteRows: Array<ReviewLog | UserExample>,
+  table: "review_logs" | "user_examples" | "seed_ledger",
+  localRows: Array<ReviewLog | UserExample | SeedLedgerEntry>,
+  remoteRows: Array<ReviewLog | UserExample | SeedLedgerEntry>,
 ): Promise<Delta> {
   const localIds = new Set(localRows.map((row) => row.id));
   const remoteIds = new Set(remoteRows.map((row) => row.id));
@@ -357,9 +383,11 @@ async function syncAppendOnly(
   const pushed = await pushRows(supabase, table, toPush);
 
   if (toPull.length > 0) {
-    // 两张表的 id 都是主键，bulkPut 不会写出重复行
+    // 三张表的 id 都是主键，bulkPut 不会写出重复行
     if (table === "review_logs") {
       await db.review_logs.bulkPut(toPull as ReviewLog[]);
+    } else if (table === "seed_ledger") {
+      await db.seed_ledger.bulkPut(toPull as SeedLedgerEntry[]);
     } else {
       await db.user_examples.bulkPut(toPull as UserExample[]);
     }

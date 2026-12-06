@@ -15,9 +15,10 @@ import { withinLocalDays } from "@/lib/study/attribution";
 import { fsrsScheduler } from "@/lib/study/fsrs";
 import { weakWordIds, type OutcomeLog } from "@/lib/study/history";
 import { gradeFor, replayWordMemory, type MemorySlice } from "@/lib/study/replay";
+import { replaySeeds, seedsEarnedInSession, type SeedAccount, type SeedLedgerInput, type SeedLogInput, type SeedPlanInput } from "@/lib/study/seeds";
 import type { ReviewRecord } from "@/lib/study/types";
 import { getActiveUserId } from "./identity";
-import { exampleIdFor, memoryIdFor, planIdFor } from "./ids";
+import { exampleIdFor, memoryIdFor, planIdFor, seedLedgerIdFor } from "./ids";
 import { db } from "./local";
 import type {
   AiUsage,
@@ -25,6 +26,7 @@ import type {
   DailyPlanItem,
   PlanStatus,
   ReviewLog,
+  SeedLedgerEntry,
   UserExample,
   WordMemory,
 } from "./types";
@@ -394,6 +396,96 @@ export async function loadRecentAiUsage(limit = 200): Promise<AiUsage[]> {
   return all
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, Math.max(limit, 0));
+}
+
+// ------------------------------------------------------------------ 瓜子账
+
+/**
+ * 瓜子重放引擎的三样输入，一次读齐。
+ *
+ * 为什么不给"只读今天"的口子：引擎要**全史**才能算出清剿（一生一次）与
+ * 连续完成（跨天接力）—— 断章取义的输入会算出错的余额，而且不报错。
+ * 单用户几千条流水，全量重放是毫秒级，不值得为它做缓存（缓存一个派生值
+ * 等于造出第二个真相来源）。
+ */
+async function loadSeedInputs(): Promise<{
+  logs: SeedLogInput[];
+  plans: SeedPlanInput[];
+  ledger: SeedLedgerInput[];
+}> {
+  const userId = getActiveUserId();
+  const [allLogs, allPlans, allLedger] = await Promise.all([
+    db.review_logs.toArray(),
+    db.daily_plans.toArray(),
+    db.seed_ledger.toArray(),
+  ]);
+  return {
+    logs: allLogs
+      .filter((row) => row.user_id === userId)
+      .map((row) => ({
+        word_id: row.word_id,
+        session_id: row.session_id,
+        is_correct: row.is_correct,
+        created_at: row.created_at,
+      })),
+    plans: allPlans
+      .filter((row) => row.user_id === userId)
+      .map((row) => ({ plan_date: row.plan_date, items: row.items })),
+    ledger: allLedger
+      .filter((row) => row.user_id === userId)
+      .map((row) => ({ kind: row.kind, amount: row.amount })),
+  };
+}
+
+/** 算出当前瓜子账（余额 / 总产出 / 今日明细）。页面唯一该用的口子 */
+export async function loadSeedAccount(now: Date): Promise<SeedAccount> {
+  const { logs, plans, ledger } = await loadSeedInputs();
+  return replaySeeds(logs, plans, ledger, now);
+}
+
+/**
+ * 「这次赚了 N 瓜子」—— 指定会话让总产出涨了多少。
+ *
+ * 会话增量必须由**引擎的差值**给出（见 `seedsEarnedInSession`），
+ * 这里只是给页面省一层 import：页面不接触三样原始输入。
+ */
+export async function seedEarnedInSession(sessionId: string, now: Date): Promise<number> {
+  const { logs, plans, ledger } = await loadSeedInputs();
+  return seedsEarnedInSession(logs, plans, ledger, sessionId, now);
+}
+
+/** 只读消费账（重放引擎在界面上要展示"花掉多少"时才需要） */
+export async function loadSeedLedger(): Promise<SeedLedgerEntry[]> {
+  const userId = getActiveUserId();
+  return (await db.seed_ledger.toArray()).filter((row) => row.user_id === userId);
+}
+
+/**
+ * 记一笔瓜子消费（或失败退款）。
+ *
+ * ⚠️ **先记账后放行**是调用方的责任（完形页：记账成功才发请求）。
+ * 这里只保证这一条本身写成功；写失败会抛给调用方 —— 那时**不要**放行请求，
+ * 否则就是"没记账白生成"。
+ */
+export async function appendSeedLedger(
+  kind: "spend" | "refund",
+  amount: number,
+  scene: string,
+  ref: string | null,
+  now: Date,
+): Promise<SeedLedgerEntry> {
+  const userId = getActiveUserId();
+  const row: SeedLedgerEntry = {
+    id: seedLedgerIdFor(userId, now),
+    user_id: userId,
+    kind,
+    amount,
+    scene,
+    ref,
+    created_at: now.toISOString(),
+  };
+  await db.seed_ledger.put(row);
+  return row;
 }
 
 // ------------------------------------------------------------------ 自检

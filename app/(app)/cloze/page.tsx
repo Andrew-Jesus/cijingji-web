@@ -34,9 +34,16 @@ import type { AiResponse, AiUsageDraft } from "@/lib/ai/contract";
 import { db } from "@/lib/db/local";
 import { dropCachedCloze, findCachedCloze, saveCloze } from "@/lib/db/clozeRepo";
 import { DATA_HONEST_NOTE, ensureSeeded, seedBundle } from "@/lib/db/seed";
-import { recordAiUsage, recordAnswer, todayKey } from "@/lib/db/studyRepo";
+import {
+  appendSeedLedger,
+  loadSeedAccount,
+  recordAiUsage,
+  recordAnswer,
+  todayKey,
+} from "@/lib/db/studyRepo";
 import type { ClozeSet } from "@/lib/db/types";
 import { useSelectedUnitId } from "@/lib/scope/selection";
+import { CLOZE_GENERATE_COST } from "@/lib/study/seeds";
 import {
   gradeCloze,
   normalizeLemma,
@@ -163,13 +170,53 @@ function ClozeScreen({ unitId }: { unitId: string }) {
    * `refresh` = 用户点「换一套」。它做的唯一一件事是**先把缓存删掉**，
    * 这样服务端那条路才会真的去生成；否则本地缓存的题会被原样读回来，
    * 用户点了半天发现题没变，还会以为按钮坏了。
+   *
+   * ── 瓜子扣费（实施方案 v1 §4）────────────────────────────────
+   * 缓存命中压根不会走到这里（页面加载时直接进 answering），
+   * 所以**走到这里的每一次都是现生成 = 3 瓜子**。顺序铁律：
+   *   ① 查余额，不够就不发请求（Q2 拍板：v1 不做缓存兜底题，如实说怎么攒）；
+   *   ② **先记账后放行** —— 记账失败就不发请求，宁可不出题不能白花；
+   *   ③ 生成失败（网络错 / 服务端报错）即时退款 —— 账本用成对 spend/refund
+   *      表达"这笔没成"，比方案 v1 的"重试免费"少一个状态机（见 types.ts 注释）；
+   *   ④ 降级到模板句（`source: "template"`）也退款 —— AI 成本没发生，
+   *      收瓜子就成了"用自己的钱补贴平台的降级"，说不过去。
    */
   async function generate(refresh = false): Promise<void> {
     setPhase({ kind: "generating" });
     setChoices({});
     setHesitation({});
 
+    /** 已记账的 spend 行 id；null = 还没记账（此时退款必须闭嘴） */
+    let spendId: string | null = null;
+    const refund = (): void => {
+      if (!spendId) return;
+      void appendSeedLedger("refund", CLOZE_GENERATE_COST, "cloze_generate", spendId, new Date()).catch(
+        () => undefined,
+      );
+    };
+
     try {
+      // ① 余额够不够 —— 引擎全量重放（毫秒级），不值得为它做缓存
+      const account = await loadSeedAccount(new Date());
+      const short = CLOZE_GENERATE_COST - account.balance;
+      if (short > 0) {
+        setPhase({
+          kind: "error",
+          message: `瓜子不够：还差 ${short} 个。答对 ${short} 个词就能攒够。`,
+        });
+        return;
+      }
+
+      // ② 先记账后放行
+      const spend = await appendSeedLedger(
+        "spend",
+        CLOZE_GENERATE_COST,
+        "cloze_generate",
+        null,
+        new Date(),
+      );
+      spendId = spend.id;
+
       if (refresh) await dropCachedCloze(unitId);
 
       const res = await fetch("/api/ai", {
@@ -180,13 +227,24 @@ function ClozeScreen({ unitId }: { unitId: string }) {
       const data = (await res.json()) as AiResponse;
 
       if (!data.ok) {
-        setPhase({ kind: "error", message: data.message });
+        refund();
+        setPhase({
+          kind: "error",
+          message: `${data.message}（${CLOZE_GENERATE_COST} 个瓜子已退回。）`,
+        });
         return;
       }
       if (data.task !== "cloze_generate") {
-        setPhase({ kind: "error", message: "服务器返回了另一种任务的结果，暂时出不了题。" });
+        refund();
+        setPhase({
+          kind: "error",
+          message: `服务器返回了另一种任务的结果，暂时出不了题。${CLOZE_GENERATE_COST} 个瓜子已退回。`,
+        });
         return;
       }
+
+      // ④ 模板句兜底不是"现生成" —— AI 没写，不收钱
+      if (data.source !== "ai") refund();
 
       const set: QuestionSet = {
         unitId: data.unit_id,
@@ -206,9 +264,12 @@ function ClozeScreen({ unitId }: { unitId: string }) {
       startedAt.current = nowMs();
       setPhase({ kind: "answering", set });
     } catch (e) {
+      refund();
       setPhase({
         kind: "error",
-        message: `没能连上服务器（${e instanceof Error ? e.message : String(e)}）。`,
+        message: `没能连上服务器（${e instanceof Error ? e.message : String(e)}）。${
+          spendId ? `${CLOZE_GENERATE_COST} 个瓜子已退回。` : ""
+        }`,
       });
     }
   }
@@ -385,6 +446,10 @@ function ClozeScreen({ unitId }: { unitId: string }) {
                   >
                     换一套题
                   </button>
+                  {/* 换一套 = 一次新的现生成，价格同「出这一套」——不说，点了才知道是暗收费 */}
+                  <p className="text-tertiary text-center text-[11px]">
+                    换一套现生成 {CLOZE_GENERATE_COST} 瓜子 · 再做一遍免费
+                  </p>
                 </div>
               </>
             ) : (
@@ -433,6 +498,10 @@ function IdleCard({ onStart }: { onStart: () => void }) {
       >
         出这一套
       </button>
+      {/* 价格如实说在按下之前。缓存里的题免费 —— 这是设计目标，不是漏洞 */}
+      <p className="text-tertiary mt-2 text-center text-[11px]">
+        现生成一套 {CLOZE_GENERATE_COST} 瓜子 · 缓存里的免费
+      </p>
     </section>
   );
 }

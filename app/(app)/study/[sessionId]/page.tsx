@@ -58,9 +58,11 @@ import {
   recordAnswer,
   saveDailyPlan,
   saveExample,
+  seedEarnedInSession,
   setPlanStatus,
   todayKey,
 } from "@/lib/db/studyRepo";
+import { SeedBurst, SeedIcon } from "@/components/study/SeedIcon";
 import { GENERIC_INTEREST_TAG, interestLabel } from "@/lib/onboarding/questions";
 import { doneWordIdsToday } from "@/lib/plan/todayProgress";
 import { assembleTodayPlan, scopeLabelOf } from "@/lib/plan/todayPlan";
@@ -223,6 +225,8 @@ export default function StudyPage() {
   const [summary, setSummary] = useState<StudySummary | null>(null);
   /** 「老熟人回来」那一行。null = 今天没有够格的故事，那一节不渲染 */
   const [returning, setReturning] = useState<ReturningView | null>(null);
+  /** 「这次赚了 N 瓜子」。null = 还没算出来（或读库失败）—— 那一行就不渲染 */
+  const [seedsEarned, setSeedsEarned] = useState<number | null>(null);
 
   // ---- 当前这张卡的作答状态 ----
   const [selected, setSelected] = useState<number | null>(null);
@@ -391,6 +395,14 @@ export default function StudyPage() {
             }
           } catch {
             if (!cancelled) setReturning(null);
+          }
+          // 「这次赚了 N 瓜子」：本场在流水里的 session_id 就是这个路由段（今天日期键）。
+          // 增量由引擎差值给出（见 seedsEarnedInSession），读失败同样不渲染。
+          try {
+            const earned = await seedEarnedInSession(sessionId, now);
+            if (!cancelled) setSeedsEarned(earned);
+          } catch {
+            if (!cancelled) setSeedsEarned(null);
           }
           setPhase("finished");
           return;
@@ -711,6 +723,13 @@ export default function StudyPage() {
       } catch {
         setReturning(null);
       }
+      // 瓜子增量同理：本场作答此刻已落库，差值才含今天的这场。失败不渲染，不打断结算。
+      try {
+        const earned = await seedEarnedInSession(session.sessionId, new Date());
+        setSeedsEarned(earned);
+      } catch {
+        setSeedsEarned(null);
+      }
       try {
         await setPlanStatus(session.sessionId, "done");
       } catch {
@@ -783,6 +802,7 @@ export default function StudyPage() {
           router={router}
           records={records}
           returning={returning}
+          seedsEarned={seedsEarned}
         />
       </Shell>
     );
@@ -1308,6 +1328,7 @@ function FinishedView({
   router,
   records,
   returning,
+  seedsEarned,
 }: {
   summary: StudySummary;
   session: SessionData;
@@ -1316,6 +1337,8 @@ function FinishedView({
   records: ReviewRecord[];
   /** 「老熟人回来」的事实（lemma 已解好）。null = 今天没有够格的故事，整节不渲染 */
   returning: ReturningView | null;
+  /** 「这次赚了 N 瓜子」。null = 没算出来；0 也不渲染 —— 喊出"赚了 0 个"是吐槽不是奖励 */
+  seedsEarned: number | null;
 }) {
   /*
     这里原来单独请小词让开一次（理由：主卡下面全是字，44px 的球正好压在左边那列单词上）。
@@ -1350,6 +1373,19 @@ function FinishedView({
           <span className="text-secondary ml-2 text-sm font-normal">/ {summary.total} 个</span>
         </p>
         <p className="text-secondary mt-3 text-xs">用时约 {formatElapsed(summary.elapsed_ms)}</p>
+        {/* 「这次赚了 N 瓜子」（Q1 拍板：做，且给瓜子动效）。
+            数字来自引擎差值（刷新也在，与主卡成绩同一个来源）；
+            粒子只在进结算页那一刻飘一次 —— 情绪要"活"，但不抢数字的戏。 */}
+        {seedsEarned !== null && seedsEarned > 0 && (
+          <p className="text-secondary mt-3 text-xs leading-relaxed">
+            <span className="relative mr-1.5 inline-block align-[-2px]">
+              <SeedIcon className="text-brand-600 inline-block h-3.5 w-3.5" />
+              <SeedBurst />
+            </span>
+            这次赚了{" "}
+            <span className="text-primary font-medium tabular-nums">{seedsEarned}</span> 个瓜子
+          </p>
+        )}
         <p className="text-secondary border-strong/60 mt-5 border-t pt-4 text-xs leading-relaxed">
           共作答 <span className="text-primary tabular-nums">{summary.attempts}</span> 次
           {/* 只在真的重复过时才解释。全对一次过的话，这句解释是在回答一个没人问的问题 ——

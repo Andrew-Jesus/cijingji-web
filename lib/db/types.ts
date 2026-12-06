@@ -212,6 +212,39 @@ export interface ReviewLog {
   created_at: string;
 }
 
+/**
+ * 瓜子消费账（实施方案 v1 §2.2）。
+ *
+ * ── 为什么只有消费记账、产出不记账 ──────────────────────────
+ * 产出（答对 / 任务单 / 清剿 / 完形 / 连续完成）全部从 `review_logs` 重放派生
+ * （`lib/study/seeds.ts`）—— 流水是没法改的事实，派生天然防重；
+ * 消费不是流水事实，只能显式记。余额 = 重放产出 − 这张表的净消费。
+ *
+ * ── 为什么是 append-only ────────────────────────────────────
+ * 生成失败退款用一条 `refund` 行抵消对应的 `spend`，**不改原行**。
+ * 只增不改让同步可以走"按 id 差集"的最省事路径（与 review_logs 同类）。
+ *
+ * ── 为什么 refund 存在（与方案 v1 §4.1"不退款"的偏差）───────
+ * 方案原设计是"失败不退款，重试走 ref 对账免费"——但"这笔账还没消费掉"
+ * 是一个状态，append-only 账本表达不了它；再引入状态列就破坏了只增不改。
+ * 改成失败即时记一笔 refund：语义相同（用户不为失败的生成付瓜子），
+ * 对账更直白（成对 spend/refund = 没花钱），实现少一个状态机。
+ */
+export interface SeedLedgerEntry {
+  /** `sv:<user_id>:<毫秒>:<4位随机>` —— 见 `lib/db/ids.ts` */
+  id: string;
+  user_id: string;
+  /** `spend`（花掉）| `refund`（失败退款）。将来有别的再加枚举 */
+  kind: "spend" | "refund";
+  /** 正数。花 / 退了多少 */
+  amount: number;
+  /** 消费场景。v1 只有 `cloze_generate`；预留 `ai_chat` / `battle` 等 */
+  scene: string;
+  /** 关联对象：spend 行自身可被 refund 行的 ref 指回，对账用 */
+  ref: string | null;
+  created_at: string;
+}
+
 export interface UserExample {
   id: string;
   user_id: string;

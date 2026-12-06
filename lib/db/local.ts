@@ -16,6 +16,7 @@ import type {
   GoalProfile,
   Profile,
   ReviewLog,
+  SeedLedgerEntry,
   Sense,
   Unit,
   UserExample,
@@ -72,6 +73,16 @@ const STORES = {
    * 按时间列表的界面还没做。多建一个索引 = 多一处将来要解释"它到底为谁服务的"。
    */
   cloze_sets: "id, user_id, &[user_id+unit_id]",
+
+  /**
+   * 瓜子消费账（append-only，见 types.ts 的 `SeedLedgerEntry`）。
+   *
+   * ⚠️ `[user_id+created_at]` **故意不是唯一索引**（与 user_examples 那种
+   * "一天一条"的确定性键不同）：生成失败即时退款时，spend 与 refund
+   * 完全可能落在同一毫秒 —— 唯一索引会把第二笔挡掉，退款就丢了。
+   * 防重靠主键 id 里的随机尾巴（`ids.seedLedgerIdFor`），不靠这条索引。
+   */
+  seed_ledger: "id, user_id, [user_id+created_at], created_at, scene",
 } as const;
 
 export class CijingjiDB extends Dexie {
@@ -95,6 +106,9 @@ export class CijingjiDB extends Dexie {
 
   /** 完形填空缓存（按单元）。见 `lib/db/clozeRepo.ts` */
   cloze_sets!: Table<ClozeSet, string>;
+
+  /** 瓜子消费账（append-only）。余额本身不存任何地方 —— 从流水重放，见 `lib/study/seeds.ts` */
+  seed_ledger!: Table<SeedLedgerEntry, string>;
 
   constructor() {
     super("cijingji");
@@ -192,6 +206,18 @@ export class CijingjiDB extends Dexie {
      * 新表只对"全新装的用户"存在 —— 老用户一切正常，只是永远查不到缓存。
      */
     this.version(5).stores(STORES);
+
+    /**
+     * ── v6：新增 `seed_ledger`（瓜子消费账）──────────────────────
+     *
+     * **只建表，不升级任何数据** —— 与 v5（完形缓存）同一性质：
+     * 表空 = "从没花过瓜子"，这是真实状态不是缺口。
+     * 产出侧（答对/任务单/清剿/完形/连续）根本不在这张表里，从流水重放。
+     *
+     * ⚠️ 空升级必须存在（Dexie 只在版本号提升时重建索引）——
+     * 不写这一版，老用户的库里永远没有这张表，第一次花瓜子当场报错。
+     */
+    this.version(6).stores(STORES);
   }
 }
 

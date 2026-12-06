@@ -29,7 +29,8 @@ import { useRouter } from "next/navigation";
 import { db } from "@/lib/db/local";
 import { getProfile, isOnboarded } from "@/lib/db/repo";
 import { ensureSeeded } from "@/lib/db/seed";
-import { loadReviewLogs } from "@/lib/db/studyRepo";
+import { loadReviewLogs, loadSeedAccount } from "@/lib/db/studyRepo";
+import { SeedIcon } from "@/components/study/SeedIcon";
 import { aggregateErrors, withinLocalDays, type ErrorAttribution } from "@/lib/study/attribution";
 import { errorTypeLabel } from "@/lib/study/grade";
 import type { ErrorType } from "@/lib/study/types";
@@ -52,6 +53,12 @@ interface ReadyData {
   byWindow: Record<WindowDays, ErrorAttribution>;
   /** 顽固词要显示成单词，不能只给 `w:suppose` 这种内部 id */
   words: Map<string, WordBrief>;
+  /**
+   * 瓜子账（余额与今日产出）。**同一份 `now`** 算的 ——
+   * 它是重放派生的，跟下面的错因统计一样：打开页面那一刻的事实。
+   * null = 读库失败，那一行不渲染（账本读不出不该连累整页）。
+   */
+  seeds: { balance: number; todayEarned: number } | null;
 }
 
 type State = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; data: ReadyData };
@@ -96,7 +103,16 @@ export default function ReviewPage() {
         const words = await loadWordBriefs(ids);
         if (cancelled) return;
 
-        setState({ status: "ready", data: { byWindow, words } });
+        // 瓜子账：重放引擎毫秒级，不值得单独加载状态。失败留给 null（不渲染那一行）
+        let seeds: ReadyData["seeds"] = null;
+        try {
+          const account = await loadSeedAccount(now);
+          seeds = { balance: account.balance, todayEarned: account.today?.earned ?? 0 };
+        } catch {
+          seeds = null;
+        }
+
+        setState({ status: "ready", data: { byWindow, words, seeds } });
       } catch (err) {
         if (cancelled) return;
         setState({ status: "error", message: err instanceof Error ? err.message : String(err) });
@@ -126,6 +142,22 @@ export default function ReviewPage() {
         <p className="text-secondary mt-2 text-xs leading-relaxed">
           这些数字是从你本机的作答记录里数出来的，不联网、不调 AI。
         </p>
+        {/* 瓜子余额放这页的理由（实施方案 §5）：它本来就是"账本页"——
+            错因是一本账、瓜子是另一本，放一屏才对得上"数出来的"这个口径。
+            读失败不渲染：账本读不出不该连累整页。 */}
+        {state.status === "ready" && state.data.seeds && (
+          <p className="text-secondary border-subtle bg-surface mt-3 flex items-center gap-1.5 rounded-md border px-3 py-2 text-xs">
+            <SeedIcon className="text-brand-600 inline-block h-3.5 w-3.5 shrink-0" />
+            <span>
+              瓜子余额{" "}
+              <span className="text-primary font-medium tabular-nums">
+                {state.data.seeds.balance}
+              </span>
+              {" · 今日 +"}
+              <span className="text-primary tabular-nums">{state.data.seeds.todayEarned}</span>
+            </span>
+          </p>
+        )}
       </header>
 
       {state.status === "loading" && (

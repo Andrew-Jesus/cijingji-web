@@ -47,6 +47,12 @@ const USER_TABLES = [
    * 页面直接读它的后果比别的表更隐蔽 —— 题本身是完整可做的，只是考的单元不对。
    */
   "cloze_sets",
+  /**
+   * 瓜子消费账。它是**钱包**—— 页面绕过仓库层直接写一笔 spend，
+   * 等于让界面行为决定余额（方案 §2.3 之所以不用 daily_plans.status 当货币依据，
+   * 防的就是这个）。读写都必须走 studyRepo 的口子。
+   */
+  "seed_ledger",
 ];
 
 const PATTERN = new RegExp(`db\\.(${USER_TABLES.join("|")})\\b`);

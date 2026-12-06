@@ -72,3 +72,16 @@ export function memoryIdFor(wordId: string, userId: string): string {
 export function clozeIdFor(unitId: string, userId: string): string {
   return `cz:${userId}:${unitId}`;
 }
+
+/**
+ * 瓜子账编号：一个人 + 一次记账 = 一条。
+ *
+ * **带主人**的理由与其他编号一致；带毫秒 + 随机尾巴是因为消费账**一天可以有很多条**
+ * （不像任务单一天一份）—— 没法用"日期"当确定性键，只能用时刻。
+ * 随机尾巴 4 位（36 进制）防的是"同一毫秒记两笔"：生成失败即时退款时
+ * spend 与 refund 可能落在同一毫秒，没有尾巴会撞主键、后写的顶掉先写的。
+ */
+export function seedLedgerIdFor(userId: string, at: Date): string {
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `sv:${userId}:${at.getTime()}:${rand}`;
+}
