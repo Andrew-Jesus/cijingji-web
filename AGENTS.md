@@ -13,11 +13,24 @@
 ```bash
 npx tsc --noEmit          # 必须 0 错
 npx eslint <改过的文件>    # 必须 0 错
-npx vitest run            # 必须全绿（基线 1062 条）
+npx vitest run            # 必须全绿（基线 1062 passed + 1 skipped，共 1063 条）
 ```
 
 三条都过才有资格说“做完了”。**测试变红不许改测试让它变绿**，除非能证明测试的期望本身写错了（要在提交说明里写清为什么）。
 ★ 测试只保证“没被改掉”，不保证“是对的” —— 断言要对着产品的事实写，不要对着上一次的文案写。
+
+## 第一件要做的事：把账对上（**未完成**）
+
+瓜子余额是**从流水数出来的**、不是存的字段（见 `lib/study/seeds.ts` 开头）。所以「两台设备余额不一样」不能靠眼看，得先算一份**云端真值**，再拿它跟设备屏幕对质。工具是只读的，**一行都不写库**：
+
+```bash
+set -a; . ./.env.local; set +a     # 只为让进程拿到环境变量，不打印任何值
+SEED_AUDIT=1 SEED_AUDIT_USER=<账号 uuid> SEED_AUDIT_EXPECT=<设备上显示的余额> \
+  npx vitest run lib/study/cloudSeedAudit.test.ts
+```
+
+判据三条：**相等 = 账对上了**；设备比云端**多** = 本地有流水没推上去（换机就丢，最危险）；设备比云端**少** = 没拉下来，或被 RLS 静默拒了。
+2026-12-06 的云端基线（uuid `7228504c-707f-4d08-a58f-544ffd200b34`）：60 条作答 / 17 张任务单 / 0 笔消费 → **43 瓜子**。这张单子**还没在真机上核过**。
 
 ## 不能破的红线（破一条就是重做）
 
@@ -25,7 +38,7 @@ npx vitest run            # 必须全绿（基线 1062 条）
 2. **每次 AI 调用必记账**（`ai_usage` 表，失败也记）。AI 网关永不报错给用户：`DeepSeek → GLM → 模板句` 逐档降级，顺序只在 `lib/ai/config.ts` 的 `TIER_ORDER`。
 3. **输出预算按任务给**（`AI_TASK_MAX_OUTPUT`）。预算不够 = HTTP 200 但正文空（看着像“模型不会写题”），判据：`finish_reason === "length"` 且正文空。
 4. **复习算法不许用 AI**：FSRS 唯一实现在 `lib/study/fsrs.ts`，`enable_fuzz: false` 必须显式写死（开了会导致重放不确定，而且不报错）。
-5. **用户层数据“读、推都按人筛”**：七张用户表只有 `lib/db` 和 `lib/sync` 能碰（门禁 `lib/db/userTablesAccess.test.ts`）。页面直接读 = 把别人的数据当自己的。
+5. **用户层数据“读、推都按人筛”**：八张用户表只有 `lib/db` 和 `lib/sync` 能碰（门禁 `lib/db/userTablesAccess.test.ts`）。页面直接读 = 把别人的数据当自己的。
 6. **用户层 id 必须带主人**（`lib/db/ids.ts`，门禁 `ids.test.ts`）。`cz:<user>:<单元>` 里的单元 id 自带冒号，**全工程不许 split 它**。
 7. **词库数据只读**：`lib/db/seed-data.json` 是校对过的成品（指纹在 `meta.content_version`）。改内容必须同步改指纹，否则老用户永远看不到新数据。
 8. **不新增运行时依赖**，尤其不碰云 SDK / UI 库。要加先问人，并说清“不加能不能做到”。
